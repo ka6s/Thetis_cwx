@@ -77,7 +77,6 @@ namespace Thetis
         private const byte EL_KEYDOWN = 0x3;	// key down
 
         private const int NKEYS = 120;			// width of the keyboard buffers
-        private const int NKPL = 60;			// # keys per line
 
         private const char EMPTY_CODE = '_';	// empty display loc
         #endregion
@@ -92,6 +91,7 @@ namespace Thetis
         public static Mutex keydisplay = new Mutex();	// around the key display
 
         private int cwxwpm;						// engine speed
+        private bool _speedSyncReady;			// true after the main-form slider has been copied in
         private uint[] mbits = new uint[64];	// the Morse element maps
         private string[] a2m2 = new string[64]; // in ASCII order from 32-95
 
@@ -116,6 +116,7 @@ namespace Thetis
         private int tpause;			// pause time in ms
         private string tqq;			// string currently being sent
         private bool altkey;		// true if alt key is pressed
+        private volatile bool keysActive = true;	// keyboard entry, off only while an F-key message sends
 
         private int kkk;			// a counter for key up event handler
         private bool keying;		// key button keying radio
@@ -123,8 +124,10 @@ namespace Thetis
         private int newptt;			// have a new setting of ptt active timing it down
         private int pttdelay;		// delay from PTT to key down
         private bool pause_checked;	// pause chekbox is checked
-        private bool stopThreads;	// tell threads to shut down
-        private bool _threadsStarted;	// threads have started
+        private volatile bool stopThreads;	// tell threads to shut down
+        private Thread keyFifoThread;
+        private Thread keyDisplayThread;
+        private char _inflight;	// claimed for send, still shown in the unsent line
 
         // define the position and size of the keyboard area
         private int kylx = 12, kyty = 180;				// ulc of key area
@@ -179,6 +182,10 @@ namespace Thetis
         private System.Windows.Forms.NumericUpDownTS udWPM;
         private CheckBoxTS chkForceToCWmode;
         private CheckBoxTS chkFocusRequired;
+        private CwxDecodeStrip decodeStrip;
+        private System.Windows.Forms.Timer decodeTimer;
+        private const int DecodeStripHeight = 268;
+        private bool decodeLayoutGuard;
         private ASCIIEncoding AE = new ASCIIEncoding();
 
         #endregion
@@ -224,6 +231,7 @@ namespace Thetis
 
         // Timer identifier.
         private int timerID;
+        private int inElement;
 
         // Timer mode.
         //private volatile TimerMode mode;
@@ -286,8 +294,7 @@ namespace Thetis
                 //}
 
                 ptt = state;
-                if (state) pttLed.BackColor = System.Drawing.Color.Red;
-                else pttLed.BackColor = System.Drawing.Color.Black;
+                PaintLed(pttLed, state ? System.Drawing.Color.Red : System.Drawing.Color.Black);
 
                 setptt_memory = state;
             }
@@ -300,12 +307,32 @@ namespace Thetis
             if (setkey_memory != state)
             {
                 NetworkIO.SetCWX(Convert.ToInt32(state));
-
-                if (state) keyLed.BackColor = System.Drawing.Color.Yellow;
-                else keyLed.BackColor = System.Drawing.Color.Black;
-
                 setkey_memory = state;
+                PaintLed(keyLed, state ? System.Drawing.Color.Yellow : System.Drawing.Color.Black);
             }
+        }
+
+        // The element timer must not wait on the UI. A synchronous control
+        // update from that thread stalls key-up and leaves the radio keyed.
+        private void PaintLed(System.Windows.Forms.Control led, System.Drawing.Color color)
+        {
+            if (led == null || led.IsDisposed) return;
+            try
+            {
+                if (led.InvokeRequired)
+                    led.BeginInvoke(new Action<System.Windows.Forms.Control, System.Drawing.Color>(ApplyLed), led, color);
+                else
+                    led.BackColor = color;
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private static void ApplyLed(System.Windows.Forms.Control led, System.Drawing.Color color)
+        {
+            if (led == null || led.IsDisposed) return;
+            led.BackColor = color;
         }
         private void quitshut()
         {
@@ -317,6 +344,50 @@ namespace Thetis
             keying = false;
             NetworkIO.SendHighPriority(1);
             Debug.Print("SendHighPriority(1) in quitshut()");
+            SetKeysActive(true);
+        }
+
+        private void SetKeysActive(bool active)
+        {
+            keysActive = active;
+            if (keyboardButton == null || keyboardButton.IsDisposed) return;
+            try
+            {
+                if (keyboardButton.InvokeRequired)
+                    keyboardButton.BeginInvoke(new Action(ApplyKeysActive));
+                else
+                    ApplyKeysActive();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private void ApplyKeysActive()
+        {
+            if (keyboardButton == null || keyboardButton.IsDisposed) return;
+            if (keysActive)
+            {
+                keyboardButton.ForeColor = System.Drawing.Color.Black;
+                keyboardButton.Text = "KEYS ACTIVE";
+                keyboardLed.BackColor = System.Drawing.Color.Cyan;
+            }
+            else
+            {
+                keyboardButton.ForeColor = System.Drawing.Color.Gray;
+                keyboardButton.Text = "Keys Off";
+                keyboardLed.BackColor = System.Drawing.Color.Black;
+            }
+        }
+
+        private bool FocusIsTextEntry()
+        {
+            Control c = this.ActiveControl;
+            if (c == null) return false;
+            if (c is TextBoxBase) return true;
+            if (c is ComboBox) return true;
+            if (c is NumericUpDown) return true;
+            return false;
         }
         private void clear_fifo()
         {
@@ -782,11 +853,30 @@ namespace Thetis
             txt9.Text = "n6vs";
 
             //RestoreSettings();
+            decodeStrip = new CwxDecodeStrip();
+            decodeStrip.Name = "decodeStrip";
+            decodeStrip.TabStop = false;
+            this.Controls.Add(decodeStrip);
             Common.RestoreForm(this, "CWX", true);
+            decodeStrip.EnsureChoice();
+            this.Resize += new System.EventHandler(this.CWX_Resize);
+            decodeTimer = new System.Windows.Forms.Timer();
+            decodeTimer.Interval = 30;
+            decodeTimer.Tick += new System.EventHandler(this.DecodeTick);
+            if (this.Width > 500 && this.Height < ExpandedOuterHeight())
+                this.Height = ExpandedOuterHeight();
+            LayoutDecodeStrip();
+            SetKeysActive(true);
 
             //		cwxwpm = 20;
             //		udWPM.Value = cwxwpm;
             cwxwpm = (int)udWPM.Value;
+            // The slider is already showing. It wins over a saved CWX speed.
+            // RestoreForm runs above, while this flag is still false, so that
+            // saved value does not move the slider.
+            _speedSyncReady = true;
+            if (console != null)
+                WPM = console.CATCWSpeed;
 
             tpause = (int)udDelay.Value * 1000;
             if (tpause < 1) tpause = tel;
@@ -808,7 +898,6 @@ namespace Thetis
             build_mbits2();
 
             stopThreads = false;
-            _threadsStarted = false;
 
             startThreads(); //[2.10.3.6]MW0LGE fixes #400
 
@@ -823,12 +912,26 @@ namespace Thetis
             //			ttdel = 50;
         }
 
+        private bool KeyThreadsAlive()
+        {
+            return (keyFifoThread != null && keyFifoThread.IsAlive)
+                || (keyDisplayThread != null && keyDisplayThread.IsAlive);
+        }
+
+        // One pair only. A second display thread reads the same pending
+        // character and sends it again. That shows up as the first typed
+        // character repeating.
         private void startThreads()
         {
-            if (stopThreads) return; // stopping/stopped
-            if (_threadsStarted) return;
+            if (KeyThreadsAlive())
+            {
+                stopThreads = false;
+                return;
+            }
 
-            Thread keyFifoThread = new Thread(new ThreadStart(keyboardFifo))
+            stopThreads = false;
+
+            keyFifoThread = new Thread(new ThreadStart(keyboardFifo))
             {
                 Name = "keyboard fifo pop thread",
                 IsBackground = true,                    // if app closes, kill this thread
@@ -836,15 +939,24 @@ namespace Thetis
             };
             keyFifoThread.Start();
 
-            Thread keyDisplayThread = new Thread(new ThreadStart(keyboardDisplay))
+            keyDisplayThread = new Thread(new ThreadStart(keyboardDisplay))
             {
                 Name = "keyboard edit box handler thread",
                 IsBackground = true,                    // if app closes, kill this thread
                 Priority = ThreadPriority.Normal
             };
             keyDisplayThread.Start();
+        }
 
-            _threadsStarted = true;
+        private void stopKeyThreads()
+        {
+            stopThreads = true;
+            if (keyFifoThread != null && keyFifoThread.IsAlive)
+                keyFifoThread.Join(400);
+            if (keyDisplayThread != null && keyDisplayThread.IsAlive)
+                keyDisplayThread.Join(400);
+            if (!KeyThreadsAlive())
+                stopThreads = false;
         }
 
         /// <summary>
@@ -859,6 +971,14 @@ namespace Thetis
             timeKillEvent(timerID);
             if (disposing)
             {
+                if (decodeTimer != null)
+                {
+                    decodeTimer.Stop();
+                    decodeTimer.Dispose();
+                    decodeTimer = null;
+                }
+                CwxAudioTap.SetEnabled(false);
+
                 if(console != null)
                 {
                     console.GlobalKeyPressDownHandlers -= onGlobalKeyDown;
@@ -871,6 +991,74 @@ namespace Thetis
                 }
             }
             base.Dispose(disposing);
+        }
+
+        private int DecodeClientHeight()
+        {
+            return kyty + kyysz + 16 + DecodeStripHeight + 8;
+        }
+
+        private int ExpandedOuterHeight()
+        {
+            int border = this.Height - this.ClientSize.Height;
+            if (border < 8 || border > 100) border = 39;
+            return DecodeClientHeight() + border;
+        }
+
+        private void LayoutDecodeStrip()
+        {
+            if (decodeLayoutGuard || decodeStrip == null) return;
+            decodeLayoutGuard = true;
+            try
+            {
+                bool expanded = this.Width > 500;
+                decodeStrip.Visible = expanded;
+                if (!expanded) return;
+                int h = DecodeStripHeight;
+                int top = this.ClientSize.Height - h - 14;
+                if (top < kyty + kyysz + 8)
+                    top = kyty + kyysz + 8;
+                decodeStrip.SetBounds(8, top, Math.Max(40, this.ClientSize.Width - 16), h);
+                decodeStrip.BringToFront();
+                expandButton.Left = this.ClientSize.Width - expandButton.Width - 4;
+                expandButton.Top = this.ClientSize.Height - expandButton.Height - 4;
+                expandButton.BringToFront();
+            }
+            finally
+            {
+                decodeLayoutGuard = false;
+            }
+        }
+
+        private void CWX_Resize(object sender, System.EventArgs e)
+        {
+            LayoutDecodeStrip();
+        }
+
+        protected override void OnVisibleChanged(System.EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            bool on = this.Visible && !this.IsDisposed;
+            if (decodeTimer != null)
+                decodeTimer.Enabled = on;
+            CwxAudioTap.SetEnabled(on);
+            if (on)
+                LayoutDecodeStrip();
+        }
+
+        private void DecodeTick(object sender, System.EventArgs e)
+        {
+            if (console == null || decodeStrip == null || !this.Visible) return;
+            try
+            {
+                long hz = (long)Math.Round(console.VFOAFreq * 1e6);
+                if (console.RITOn)
+                    hz += console.RITValue;
+                decodeStrip.Tick(console.RX1FilterLow, console.RX1FilterHigh, console.CWPitch, console.RX1DSPMode, hz);
+            }
+            catch
+            {
+            }
         }
         #endregion
 
@@ -996,8 +1184,8 @@ namespace Thetis
             this.keyboardButton.Selectable = true;
             this.keyboardButton.Size = new System.Drawing.Size(112, 23);
             this.keyboardButton.TabIndex = 45;
-            this.keyboardButton.Text = "Keyboard";
-            this.toolTip1.SetToolTip(this.keyboardButton, " Enable keyboard.  This must be selected for keyboard to work.");
+            this.keyboardButton.Text = "KEYS ACTIVE";
+            this.toolTip1.SetToolTip(this.keyboardButton, "Keyboard is active. It turns off while a function-key message is sending.");
             this.keyboardButton.Enter += new System.EventHandler(this.keyboardButton_Enter);
             this.keyboardButton.KeyPress += new System.Windows.Forms.KeyPressEventHandler(this.keyboardButton_KeyPress);
             this.keyboardButton.Leave += new System.EventHandler(this.keyboardButton_Leave);
@@ -1335,7 +1523,7 @@ namespace Thetis
             0});
             this.udWPM.Location = new System.Drawing.Point(240, 8);
             this.udWPM.Maximum = new decimal(new int[] {
-            99,
+            60,
             0,
             0,
             0});
@@ -1404,6 +1592,7 @@ namespace Thetis
             this.label7.Size = new System.Drawing.Size(256, 32);
             this.label7.TabIndex = 47;
             this.label7.Text = "label7";
+            this.label7.Visible = false;
             // 
             // udDrop
             // 
@@ -1444,6 +1633,7 @@ namespace Thetis
             this.label6.Size = new System.Drawing.Size(256, 32);
             this.label6.TabIndex = 28;
             this.label6.Text = "label6";
+            this.label6.Visible = false;
             // 
             // label5
             // 
@@ -1453,6 +1643,7 @@ namespace Thetis
             this.label5.Size = new System.Drawing.Size(256, 32);
             this.label5.TabIndex = 27;
             this.label5.Text = "label5";
+            this.label5.Visible = false;
             // 
             // label4
             // 
@@ -1462,6 +1653,7 @@ namespace Thetis
             this.label4.Size = new System.Drawing.Size(256, 32);
             this.label4.TabIndex = 25;
             this.label4.Text = "label4";
+            this.label4.Visible = false;
             // 
             // udDelay
             // 
@@ -1565,6 +1757,7 @@ namespace Thetis
             this.Load += new System.EventHandler(this.CWX_Load);
             this.Paint += new System.Windows.Forms.PaintEventHandler(this.CWX_Paint);
             this.KeyDown += new System.Windows.Forms.KeyEventHandler(this.CWX_KeyDown_1);
+            this.KeyPress += new System.Windows.Forms.KeyPressEventHandler(this.CWX_KeyPress);
             this.KeyUp += new System.Windows.Forms.KeyEventHandler(this.CWX_KeyUp_1);
             this.MouseMove += new System.Windows.Forms.MouseEventHandler(this.CWX_MouseMove);
             ((System.ComponentModel.ISupportInitialize)(this.udWPM)).EndInit();
@@ -1584,6 +1777,7 @@ namespace Thetis
 
             if (this.Width > 500)
             {
+                if (decodeStrip != null) decodeStrip.Visible = false;
                 this.Width = 466;
                 this.Height = 190;
                 expandButton.Left = 432;
@@ -1593,29 +1787,19 @@ namespace Thetis
             else
             {
                 this.Width = 720;
-                this.Height = 320;
-                expandButton.Left = 688;
-                expandButton.Top = 266;
+                this.Height = ExpandedOuterHeight();
+                if (decodeStrip != null) decodeStrip.Visible = true;
                 toolTip1.SetToolTip(expandButton, "Compress Form");
+                LayoutDecodeStrip();
             }
         }
 
         private void keyboardButton_Leave(object sender, System.EventArgs e)
         {
-
-            keyboardButton.ForeColor = System.Drawing.Color.Gray;
-            keyboardButton.Text = "Keys Off";
-            keyboardLed.BackColor = System.Drawing.Color.Black;
-
         }
 
         private void keyboardButton_Enter(object sender, System.EventArgs e)
         {
-
-            keyboardButton.ForeColor = System.Drawing.Color.Black;
-            keyboardButton.Text = "KEYS ACTIVE";
-            keyboardLed.BackColor = System.Drawing.Color.Cyan;
-
         }
 
         // this guy checks for the release of the Alt key
@@ -1643,6 +1827,19 @@ namespace Thetis
                 e.KeyData.ToString() + " " +
                 e.KeyValue.ToString("x");
 
+            // The Keys button has focus, so the space bar clicks that button
+            // and never arrives as a typed space.
+            if (e.KeyCode == Keys.Space)
+            {
+                if (keysActive && !FocusIsTextEntry())
+                {
+                    process_key(' ');
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                }
+                return;
+            }
+
             if (key == 122)			// F11
             {
                 chkPause.Checked = !chkPause.Checked;
@@ -1659,7 +1856,8 @@ namespace Thetis
             }
             else if (key >= 112 && key <= 120)      //W2PA Let F keys activate messages directly
             {
-                queue_start(key - 111);  
+                queue_start(key - 111);
+                e.Handled = true;
             }
 
             else if (e.KeyCode.ToString().Equals("Menu")) altkey = true;
@@ -1679,11 +1877,23 @@ namespace Thetis
 
         }
 
+        private void CWX_KeyPress(object sender, System.Windows.Forms.KeyPressEventArgs e)
+        {
+            if (!keysActive || console == null || !console.PowerOn) return;
+            if (FocusIsTextEntry()) return;
+            char key = e.KeyChar;
+            if (!((key >= ' ' && key <= '~') || key == (char)8)) return;
+            process_key(key);
+            e.Handled = true;
+        }
+
         private void keyboardButton_KeyPress(object sender, System.Windows.Forms.KeyPressEventArgs e)
         {
-            if (!console.PowerOn) return;
-
+            if (!keysActive || console == null || !console.PowerOn) return;
+            // The form KeyPress usually consumes this. If it does not,
+            // process_key still ignores a second copy of the same key.
             process_key(e.KeyChar);
+            e.Handled = true;
         }
 
         public void KeyAction()
@@ -1755,16 +1965,12 @@ namespace Thetis
 
             // shut downs
             // savesettings, close threads, kill mmtimer
-            stopThreads = true;
             if (timerID != 0)
             {
                 timeKillEvent(timerID);		// kill the mmtimer
+                timerID = 0;
             }
-            Thread.Sleep(200);		// let it all stop
-
-            //[2.10.3.6]MW0LGE
-            _threadsStarted = false;
-            stopThreads = false; // assume they have all stopped by now
+            stopKeyThreads();
 
             //SaveSettings();
             Common.SaveForm(this, "CWX");
@@ -1793,6 +1999,11 @@ namespace Thetis
             _shown = true;
 
             base.Show();
+            if (keysActive)
+            {
+                SetKeysActive(true);
+                keyboardButton.Focus();
+            }
 
             if (console != null) console.CWXShownHandlers?.Invoke(_shown);
         }
@@ -1801,7 +2012,27 @@ namespace Thetis
         // periodic event occurs.
         private void TimerPeriodicEventCallback(int id, int msg, int user, int param1, int param2)
         {
-            process_element();
+            if (System.Threading.Interlocked.CompareExchange(ref inElement, 1, 0) != 0)
+                return;
+            try
+            {
+                process_element();
+            }
+            catch
+            {
+                try
+                {
+                    setkey(false);
+                    setptt(false);
+                }
+                catch
+                {
+                }
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref inElement, 0);
+            }
         }
 
         public void PressFNkey(int fn_number)
@@ -1928,6 +2159,17 @@ namespace Thetis
             setup_timer();
             if (oldValue != cwxwpm)
                 console?.CWXSpeedChangedHandlers?.Invoke(oldValue, cwxwpm);
+
+            if (!_speedSyncReady || console == null) return;
+
+            // The main slider only goes to 60. Stay inside that so both show the same speed.
+            int speed = cwxwpm;
+            if (speed < 1) speed = 1;
+            else if (speed > 60) speed = 60;
+            if (console.CATCWSpeed != speed)
+                console.CATCWSpeed = speed;
+            if ((int)udWPM.Value != speed)
+                udWPM.Value = speed;
         }
         private void udWPM_LostFocus(object sender, EventArgs e)
         {
@@ -2014,69 +2256,107 @@ namespace Thetis
             keydisplay.ReleaseMutex();
         }
 
-        private readonly Object m_objLock = new Object();
         private void show_keys(Graphics formGraphics = null)
         {
-            string s;
-            int i;
-            int x, y, dx, dy;
-            int kyrx = kylx + kyxsz + 1;
-            int kyby = kyty + kyysz + 1;
+            if (this.Disposing || this.IsDisposed) return;
 
-            lock (m_objLock)
+            // Drawing from the keyboard thread takes a DC on the UI window.
+            // If the UI thread is already painting, that GetDC call never
+            // returns, and the element timer then stalls with the key down.
+            if (formGraphics == null)
             {
-                y = kyty + 2;
-                dx = 11; dy = 19;
-
-                if (this.Disposing || this.IsDisposed) return;
-                if (formGraphics == null) formGraphics = this.CreateGraphics(); //MW0LGE
-
-                System.Drawing.Font drawFont = new System.Drawing.Font("Courier New", 14, FontStyle.Bold);
-                System.Drawing.SolidBrush drawBrush = new System.Drawing.SolidBrush(System.Drawing.Color.Black);
-                System.Drawing.SolidBrush grayBrush = new System.Drawing.SolidBrush(System.Drawing.Color.Gray);
-                System.Drawing.SolidBrush whiteBrush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
-                formGraphics.FillRectangle(whiteBrush, new Rectangle(kylx, kyty, kyxsz + 1, kyysz + 1));
-
-                // draw a box around the area
-                Pen myPen = new Pen(Color.Gray, 1);
-                formGraphics.DrawLine(myPen, kylx, kyty, kyrx, kyty);
-                formGraphics.DrawLine(myPen, kyrx, kyty, kyrx, kyby);
-                formGraphics.DrawLine(myPen, kyrx, kyby, kylx, kyby);
-                formGraphics.DrawLine(myPen, kylx, kyby, kylx, kyty);
-                myPen.Dispose();
-
-                keydisplay.WaitOne();
-                x = kylx;
-                for (i = 0; i < NKEYS; i++)
+                try
                 {
-                    s = kbufold.GetValue(i).ToString();
-                    formGraphics.DrawString(s, drawFont, grayBrush, (float)x, (float)y);
-                    if ((i % NKPL) == (NKPL - 1))
-                    {
-                        x = kylx; y += dy;
-                    }
-                    else x += dx;
+                    if (this.InvokeRequired)
+                        this.BeginInvoke(new Action(() => { if (!this.IsDisposed) this.Invalidate(); }));
+                    else
+                        this.Invalidate();
                 }
-
-                x = kylx;
-                for (i = 0; i < NKEYS; i++)
+                catch (InvalidOperationException)
                 {
-                    s = kbufnew.GetValue(i).ToString();
-                    formGraphics.DrawString(s, drawFont, drawBrush, (float)x, (float)y);
-                    if ((i % NKPL) == (NKPL - 1))
-                    {
-                        x = kylx; y += dy;
-                    }
-                    else x += dx;
                 }
+                return;
+            }
+
+            char[] oldKeys = new char[NKEYS];
+            char[] newKeys = new char[NKEYS];
+            keydisplay.WaitOne();
+            try
+            {
+                for (int n = 0; n < NKEYS; n++)
+                {
+                    oldKeys[n] = (char)kbufold.GetValue(n);
+                    newKeys[n] = (char)kbufnew.GetValue(n);
+                }
+            }
+            finally
+            {
                 keydisplay.ReleaseMutex();
+            }
 
+            Rectangle box = new Rectangle(kylx, kyty, kyxsz, kyysz);
+            string sent = BufferText(oldKeys, false);
+            string pending = BufferText(newKeys, true);
+            string text = sent + pending;
+
+            System.Drawing.Font drawFont = new System.Drawing.Font("Courier New", 18f, FontStyle.Bold, GraphicsUnit.Pixel);
+            System.Drawing.SolidBrush whiteBrush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+            TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.Left | TextFormatFlags.Top;
+            System.Drawing.Region oldClip = formGraphics.Clip;
+            try
+            {
+                formGraphics.SetClip(box);
+                formGraphics.FillRectangle(whiteBrush, box);
+                formGraphics.DrawRectangle(Pens.Gray, box);
+
+                if (text.Length == 0) return;
+
+                // One stream, left to right from the top line. A full line
+                // wraps to the next. A space keeps its column so words stay apart.
+                int charW = Math.Max(1, TextRenderer.MeasureText(formGraphics, "M", drawFont, new Size(int.MaxValue, int.MaxValue), flags).Width);
+                int lineH = Math.Max(charW, TextRenderer.MeasureText(formGraphics, "Mg", drawFont, new Size(int.MaxValue, int.MaxValue), flags).Height);
+                int perLine = Math.Max(1, (box.Width - 8) / charW);
+                int maxLines = Math.Max(1, (box.Height - 6) / lineH);
+                int totalLines = (text.Length + perLine - 1) / perLine;
+                int firstLine = Math.Max(0, totalLines - maxLines);
+                int start = firstLine * perLine;
+                int x0 = box.Left + 4;
+                int y0 = box.Top + 3;
+
+                for (int i = start; i < text.Length; i++)
+                {
+                    char ch = text[i];
+                    if (ch == ' ') continue;
+                    int col = (i - start) % perLine;
+                    int row = (i - start) / perLine;
+                    TextRenderer.DrawText(formGraphics, ch.ToString(), drawFont,
+                        new Point(x0 + col * charW, y0 + row * lineH),
+                        i < sent.Length ? Color.Gray : Color.Black, flags);
+                }
+            }
+            finally
+            {
+                formGraphics.Clip = oldClip;
+                oldClip.Dispose();
                 drawFont.Dispose();
                 whiteBrush.Dispose();
-                drawBrush.Dispose();
-                grayBrush.Dispose();
-                formGraphics.Dispose();
             }
+        }
+
+        // pending: characters from the left up to the first empty cell.
+        // sent: characters after the leading empty cells. Newest is at the end.
+        private static string BufferText(char[] keys, bool pending)
+        {
+            if (pending)
+            {
+                int n = 0;
+                while (n < keys.Length && keys[n] != EMPTY_CODE) n++;
+                return n == 0 ? "" : new string(keys, 0, n);
+            }
+
+            int start = 0;
+            while (start < keys.Length && keys[start] == EMPTY_CODE) start++;
+            return start >= keys.Length ? "" : new string(keys, start, keys.Length - start);
         }
 
         private void clearButton_Click(object sender, System.EventArgs e)
@@ -2298,7 +2578,7 @@ namespace Thetis
                     if (b >= 32)
                     {
                         loadchar(c);
-                        while (infifo > 2)
+                        while (infifo > 2 && !stopThreads)
                         {
                             Thread.Sleep(10);
                         }
@@ -2310,42 +2590,96 @@ namespace Thetis
         }
 
         // the keyboardDisplay() thread pulls keys from the left hand edge (top)
-        // of the keyboard display and stuffs them into fifo2 then causes the display
-        // to be updated.  The keys are put into the display buffer by the keystroke event
-        // handler.
+        // of the keyboard display and stuffs them into fifo2. The character
+        // stays in the unsent line until that letter has been played.
+        // Moving it to the sent line at the moment it is queued paints the
+        // first typed character twice: once where it was entered, then at
+        // the far end of the sent line.
 
         private void keyboardDisplay()		// watch and maintain the the keyboard display
         {
-            char topkey;
-            int i;
-
             while (!stopThreads)
             {
-                while (pause_checked) Thread.Sleep(100);
+                while (pause_checked && !stopThreads) Thread.Sleep(100);
+                if (stopThreads) break;
 
-                if ((topkey = (char)kbufnew.GetValue(0)) != EMPTY_CODE)
+                char claim = '\0';
+                keydisplay.WaitOne();
+                try
                 {
-                    keydisplay.WaitOne();
-                    // shift old left one and insert topkey at the right
+                    // One claim only. A second display thread must not send
+                    // the same pending character again.
+                    if (_inflight == '\0')
+                    {
+                        char topkey = (char)kbufnew.GetValue(0);
+                        if (topkey != EMPTY_CODE)
+                        {
+                            _inflight = topkey;
+                            claim = topkey;
+                        }
+                    }
+                }
+                finally
+                {
+                    keydisplay.ReleaseMutex();
+                }
+
+                if (claim == '\0')
+                {
+                    Thread.Sleep(20);		// this was originally 10 ms
+                    continue;
+                }
+
+                push_fifo2((byte)claim);
+
+                // Wait until keyboardFifo has turned this character into
+                // elements, then until those elements have been played.
+                // infifo can still be 0 for a moment after the push.
+                int spins = 0;
+                while (!stopThreads && spins < 100 && infifo == 0 && infifo2 > 0)
+                {
+                    Thread.Sleep(5);
+                    spins++;
+                }
+                while (infifo > 0 && !stopThreads) Thread.Sleep(10);
+
+                FinishInflight(claim);
+            }
+        }
+
+        // Drop a claimed character from the unsent line into the sent line.
+        // If it was cleared or backspaced, leave the buffers alone.
+        private void FinishInflight(char claim)
+        {
+            bool moved = false;
+            int i;
+
+            keydisplay.WaitOne();
+            try
+            {
+                if (_inflight == claim && claim != '\0' && (char)kbufnew.GetValue(0) == claim)
+                {
                     for (i = 0; i < (NKEYS - 1); i++)
                     {
                         kbufold.SetValue(kbufold.GetValue(i + 1), i);
                     }
-                    kbufold.SetValue(topkey, NKEYS - 1);
-                    // shift new left one and insert EMPTY_CODE at the right
+                    kbufold.SetValue(claim, NKEYS - 1);
                     for (i = 0; i < (NKEYS - 1); i++)
                     {
                         kbufnew.SetValue(kbufnew.GetValue(i + 1), i);
                     }
                     kbufnew.SetValue(EMPTY_CODE, NKEYS - 1);
-                    keydisplay.ReleaseMutex();
-                    push_fifo2((byte)topkey);
-                    show_keys();
-                    while (infifo > 0) Thread.Sleep(10);
-                    // somehow wait here 'till character has been sent
+                    moved = true;
                 }
-                else Thread.Sleep(20);		// this was originally 10 ms
+                if (_inflight == claim)
+                    _inflight = '\0';
             }
+            finally
+            {
+                keydisplay.ReleaseMutex();
+            }
+
+            if (moved) show_keys();
         }
         public bool ForceToCWmode
         {
@@ -2366,6 +2700,8 @@ namespace Thetis
             kquit = true;
             quit = true;
             while (quit) Thread.Sleep(10);
+
+            SetKeysActive(false);
 
             switch (qmsg)
             {
@@ -2495,11 +2831,29 @@ namespace Thetis
             if (npause == false) push_fifo(EL_END);	// stuff an end command if no
             // pauses in the message
         }
+        private char _lastTyped;
+        private int _lastTypedTick;
+
         private void process_key(char key)	// keys from keyboardButton_KeyPress event
         {
 #if(CWX_DEBUG)
 			Debug.WriteLine((char)key + "key " + (int)key);
 #endif
+
+            if (key == 8)
+            {
+                _lastTyped = '\0';
+                backspace();
+                return;
+            }
+
+            // A second delivery of the same key arrives in the same
+            // millisecond. A real repeat is a separate press.
+            int now = Environment.TickCount;
+            if (key == _lastTyped && unchecked(now - _lastTypedTick) >= 0 && unchecked(now - _lastTypedTick) < 20)
+                return;
+            _lastTyped = key;
+            _lastTypedTick = now;
 
             if (key >= ' ' && key <= '~')	// a possible code
             {
@@ -2511,7 +2865,6 @@ namespace Thetis
                 insert_key(key);		// insert into unsent
                 show_keys();
             }
-            else if (key == 8) backspace();
         }
 
         private void CbMorse_SelectedIndexChanged(object sender, EventArgs e)

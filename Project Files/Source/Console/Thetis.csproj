@@ -637,6 +637,48 @@
       <DependentUpon>console.cs</DependentUpon>
     </Compile>
     <Compile Include="CW\CWInput.cs" />
+    <Compile Include="CW\SpectrumMorseDecoder.cs" />
+    <Compile Include="CW\CwxPassbandSpectrum.cs" />
+    <Compile Include="CW\CwxDecodeStrip.cs" />
+    <Compile Include="CW\CwxAudioTap.cs" />
+    <Compile Include="CW\CwskMorseDecoder.cs" />
+    <Compile Include="CW\DeepCwMorseDecoder.cs" />
+    <Content Include="CW\native\x86\cwskimmer.dll" Condition="'$(PlatformTarget)' == 'x86'">
+      <Link>cwskimmer.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\x64\cwskimmer.dll" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>cwskimmer.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\x64\deepcw.dll" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>deepcw.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\x64\onnxruntime.dll" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>onnxruntime.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\x64\onnxruntime_providers_shared.dll" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>onnxruntime_providers_shared.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\x64\libwinpthread-1.dll" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>libwinpthread-1.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\models\model.onnx" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>models\model.onnx</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\models\model.onnx.json" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>models\model.onnx.json</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="CW\native\deepcw\models\DEEPCW-AGPL-LICENSE" Condition="'$(PlatformTarget)' == 'x64'">
+      <Link>models\DEEPCW-AGPL-LICENSE</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Compile Include="GlobalMouseHandler.cs" />
     <Compile Include="HPSDR\Alex.cs" />
     <Compile Include="audio.cs">

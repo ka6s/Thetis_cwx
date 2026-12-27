@@ -1111,8 +1111,29 @@ namespace Thetis
 
         public static void CMSetScopeRun(int id, bool run)
         {
-            Scope.SetScopeRun(id, run ? 1 : 0); //[2.10.3.4]MW0LGE run on/off
-            Scope.dscope[id].Run = run;
+            if (id >= 0 && id < Scope.dscope.Length && Scope.dscope[id] != null)
+                Scope.dscope[id].Run = run;
+            bool tap = id == 0 && CwxAudioTap.Active;
+            Scope.SetScopeRun(id, (run || tap) ? 1 : 0); //[2.10.3.4]MW0LGE run on/off
+        }
+
+        /// <summary>
+        /// Keep the RX1 audio callback alive so CWX can copy the filtered
+        /// receiver audio without turning the scope display on.
+        /// </summary>
+        public static void SetCwxAudioTap(bool enable)
+        {
+            CwxAudioTap.Active = enable;
+            bool scopeOn = false;
+            if (Scope.dscope != null && Scope.dscope.Length > 0 && Scope.dscope[0] != null)
+                scopeOn = Scope.dscope[0].Run;
+            try
+            {
+                Scope.SetScopeRun(0, (enable || scopeOn) ? 1 : 0);
+            }
+            catch
+            {
+            }
         }
 
         public static void CMSetTXOutputLevelRun()
@@ -2324,6 +2345,17 @@ namespace Thetis
 
         unsafe public void xscope(int state, double* data)
         {
+            // state 0 is RX channel audio, already band-limited by the Thetis filter.
+            if (state == 0 && data != null && CwxAudioTap.Active)
+            {
+                try
+                {
+                    CwxAudioTap.Copy(data);
+                }
+                catch
+                {
+                }
+            }
             if (run && (condx == state))
             {
                 if (System.Threading.Interlocked.Exchange(ref busy, 1) != 1)

@@ -28819,6 +28819,10 @@ namespace Thetis
                 CWKeyerSpeedChangedHandlers?.Invoke(_old_cw_keyer_speed, ptbCWSpeed.Value);
                 _old_cw_keyer_speed = ptbCWSpeed.Value;
             }
+
+            // Same WPM as the CWX speed box. The field, so this does not open that window.
+            if (m_frmCWXForm != null && !m_frmCWXForm.IsDisposed && m_frmCWXForm.WPM != ptbCWSpeed.Value)
+                m_frmCWXForm.WPM = ptbCWSpeed.Value;
         }
 
         private void chkVOX_CheckedChanged(object sender, System.EventArgs e)
